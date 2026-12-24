@@ -35,6 +35,8 @@ pub struct Local {
     pub sizes: Option<Vec<(Junk, u64)>>,
     pub cleaned: Option<u64>,
     pub busy: bool,
+    /// The job in progress is the memory release.
+    pub freeing: bool,
 }
 
 impl Local {
@@ -88,7 +90,8 @@ fn sample() -> Report {
 fn run(job: Job) -> Vec<Report> {
     let sizes = || Report::Sizes(Junk::ALL.map(|junk| (junk, junk.size())).to_vec());
     match job {
-        Job::FreeMemory => vec![Report::Freed(tools::free_memory().map_err(|e| e.to_string()))],
+        // The new usage comes along, so that the meter does not lag behind.
+        Job::FreeMemory => vec![Report::Freed(tools::free_memory().map_err(|e| e.to_string())), sample()],
         Job::Scan => vec![sizes()],
         Job::Clean(selected) => {
             let removed = selected.into_iter().map(Junk::clean).sum();
