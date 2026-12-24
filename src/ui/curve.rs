@@ -1,14 +1,19 @@
 //! The draggable fan curve.
 
-use dragon_rs::fan::{Fan, Profile, MAX_DUTY};
+use dragon_rs::{
+    decode::FanCurve,
+    fan::{Fan, Profile, MAX_DUTY},
+};
 use eframe::egui::{self, pos2, vec2, Align2, FontId, Rect, Stroke};
 
 use crate::theme::{self, ACCENT, LINE, PANEL, TEXT, TEXT_DIM, WELL};
 
+/// `stock` is the factory curve in use now: it gives the thresholds and the lowest duties.
 pub fn curve_editor(
     ui: &mut egui::Ui,
     draft: &mut Profile,
     fan: Fan,
+    stock: &FanCurve,
     temp: Option<u8>,
     height: f32,
     dragged: &mut Option<usize>,
@@ -16,7 +21,6 @@ pub fn curve_editor(
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::click_and_drag());
     let plot = Rect::from_min_max(rect.min + vec2(34.0, 20.0), rect.max - vec2(4.0, 22.0));
-    let stock = fan.stock();
     let steps = stock.duties.len();
     let column = plot.width() / steps as f32;
     let point = |step: usize, duty: u8| {
@@ -54,8 +58,8 @@ pub fn curve_editor(
     }
     let line = |duties: &[u8; 7]| (0..steps).map(|i| point(i, duties[i])).collect::<Vec<_>>();
     painter.line(line(&stock.duties), Stroke::new(1.5, TEXT_DIM));
-    let duties = draft.duties(fan);
-    painter.line(line(duties), Stroke::new(2.5, ACCENT));
+    let duties = draft.duties_on(fan, stock);
+    painter.line(line(&duties), Stroke::new(2.5, ACCENT));
     for (step, duty) in duties.iter().enumerate() {
         let center = point(step, *duty);
         painter.circle(center, 6.0, ACCENT, Stroke::new(2.0, PANEL));
@@ -96,7 +100,7 @@ mod tests {
             };
             let _ = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                    curve_editor(ui, &mut draft, Fan::Cpu, Some(60), 170.0, &mut dragged);
+                    curve_editor(ui, &mut draft, Fan::Cpu, Fan::Cpu.stock(), Some(60), 170.0, &mut dragged);
                 });
             });
         }
