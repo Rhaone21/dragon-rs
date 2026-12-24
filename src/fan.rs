@@ -12,9 +12,14 @@ use crate::{
 
 pub const MAX_DUTY: u8 = 100;
 
-/// Stock curves read from this laptop on 2026-12-24; also the values to restore.
+/// Stock curves read from this laptop on 2026-12-24 in the Balanced power mode.
+/// Eco loads the same ones.
 pub const STOCK_CPU: FanCurve =
     FanCurve { temps: [50, 57, 64, 71, 78, 85], duties: [0, 40, 48, 56, 64, 72, 80] };
+/// The CPU curve that the firmware loads in the Sport and Extreme power modes. Read from this
+/// laptop on 2026-12-25; the GPU curve stays the same.
+pub const SPORT_CPU: FanCurve =
+    FanCurve { temps: [50, 56, 62, 70, 75, 80], duties: [0, 45, 55, 65, 75, 85, 95] };
 pub const STOCK_GPU: FanCurve =
     FanCurve { temps: [55, 60, 65, 70, 75, 80], duties: [0, 46, 54, 62, 70, 80, 90] };
 
@@ -32,6 +37,16 @@ impl Fan {
             Self::Cpu => &STOCK_CPU,
             Self::Gpu => &STOCK_GPU,
         }
+    }
+
+    /// The factory curve with these thresholds. The firmware loads another CPU curve when the
+    /// power mode changes, a few seconds later, so the thresholds tell which one is loaded.
+    pub fn factory(self, temps: &[u8; 6]) -> Option<&'static FanCurve> {
+        let curves: &[&'static FanCurve] = match self {
+            Self::Cpu => &[&STOCK_CPU, &SPORT_CPU],
+            Self::Gpu => &[&STOCK_GPU],
+        };
+        curves.iter().copied().find(|curve| curve.temps == *temps)
     }
 }
 
@@ -62,6 +77,12 @@ impl Profile {
             Fan::Cpu => &self.cpu,
             Fan::Gpu => &self.gpu,
         }
+    }
+
+    /// The duties to use on a factory curve: the profile, but never below that curve.
+    pub fn duties_on(&self, fan: Fan, factory: &FanCurve) -> [u8; 7] {
+        let duties = self.duties(fan);
+        std::array::from_fn(|step| duties[step].max(factory.duties[step]))
     }
 
     /// Changes one duty and drags its neighbours along, so the curve stays valid.
