@@ -14,10 +14,10 @@ use eframe::egui::{
 
 use super::{
     curve::curve_editor,
-    graph,
+    graph, motion,
     widgets::{
-        bytes, decimal, dim, figure, focus_ring, heading, icons, meter, panel, primary, secondary,
-        segmented, swatch, switch, tachometer, thousands, title,
+        bytes, decimal, dim, fan_speed, figure, focus_ring, fullness, heading, icons, meter, panel,
+        primary, ring, secondary, segmented, swatch, switch, thousands, title, Released,
     },
 };
 use crate::{
@@ -26,14 +26,12 @@ use crate::{
     App,
 };
 
-/// Full scale of the rev counters; the fans reach about 7600 RPM.
-const MAX_RPM: f32 = 8000.0;
 const SIDE: f32 = 272.0;
 /// Heights on the first page: its mode panel, the panels at the right, and the left panel
 /// without the graph.
 const MODE_STRIP: f32 = 112.0;
 const SIDE_HEIGHT: f32 = 526.0;
-const READOUTS: f32 = 227.0;
+const READOUTS: f32 = 237.0;
 
 struct Mode {
     name: &'static str,
@@ -162,8 +160,9 @@ fn readout(ui: &mut egui::Ui, name: &str, temp: Option<u8>, missing: &str, rpm: 
         let at = egui::pos2(end, rect.bottom() - 9.0);
         painter.text(at, Align2::LEFT_BOTTOM, word, FontId::proportional(theme::SIZE_BODY), color);
     }
-    tachometer(ui, rpm.map_or(0.0, |rpm| rpm as f32 / MAX_RPM));
+    fan_speed(ui, rpm);
     ui.horizontal(|ui| {
+        ui.label(dim("Kipas"));
         let rpm = rpm.map_or("N/A".into(), thousands);
         ui.label(RichText::new(rpm).font(theme::display(17.0)));
         ui.label(dim("RPM"));
@@ -206,12 +205,60 @@ fn mode_strip(ui: &mut egui::Ui, app: &mut App, status: &Status) {
 fn memory_panel(ui: &mut egui::Ui, app: &mut App) {
     panel(ui, |ui| {
         ui.label(heading("Memori"));
-        memory_usage(ui, app);
-        free_memory(ui, app);
+        let released = released(ui, app);
+        memory_usage(ui, app, released);
+        ui.add_space(4.0);
+        ui.horizontal(|ui| free_memory(ui, app, secondary("Bebaskan"), released));
     });
 }
 
-fn memory_usage(ui: &mut egui::Ui, app: &App) {
+/// The memory that was just freed, while its animation runs.
+fn released(ui: &egui::Ui, app: &App) -> Released {
+    let freed = match app.local.freed {
+        Some(Ok(freed)) => Some(freed),
+        _ => None,
+    };
+    let progress = motion::after_change(ui, egui::Id::new("freed"), freed, 2.0);
+    match (freed, app.local.memory, progress) {
+        (Some(freed), Some(memory), Some(progress)) if memory.total > 0 => {
+            Released { share: freed as f32 / memory.total as f32, progress }
+        }
+        _ => Released { share: 0.0, progress: 1.0 },
+    }
+}
+
+/// The large version on the tools page.
+fn memory_hero(ui: &mut egui::Ui, app: &mut App) {
+    panel(ui, |ui| {
+        let released = released(ui, app);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 32.0;
+            let share = app.local.memory.map_or(0.0, |memory| memory.share());
+            ring(ui, "Memori terpakai", share, released, app.local.busy && app.local.freeing);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                ui.add_space(8.0);
+                ui.label(heading("Bebaskan memori"));
+                match app.local.memory {
+                    Some(memory) => ui.horizontal(|ui| {
+                        ui.label(figure(bytes(memory.total - memory.used)));
+                        ui.label(dim(format!("kosong dari {}", bytes(memory.total))));
+                    }),
+                    None => ui.horizontal(|ui| {
+                        ui.label(figure("N/A"));
+                    }),
+                };
+                let note = "Program yang butuh memori akan mengambilnya lagi, jadi angkanya bisa naik pelan-pelan.";
+                ui.label(dim(note));
+                ui.add_space(8.0);
+                let button = primary("Bebaskan memori").min_size(vec2(200.0, 44.0));
+                ui.horizontal(|ui| free_memory(ui, app, button, released));
+            });
+        });
+    });
+}
+
+fn memory_usage(ui: &mut egui::Ui, app: &App, released: Released) {
     let Some(memory) = app.local.memory else {
         ui.label(figure("N/A"));
         return;
@@ -220,22 +267,24 @@ fn memory_usage(ui: &mut egui::Ui, app: &App) {
         ui.label(figure(format!("{:.0}%", memory.share() * 100.0)));
         ui.label(dim(format!("{} dari {}", bytes(memory.used), bytes(memory.total))));
     });
-    meter(ui, memory.share());
+    meter(ui, memory.share(), released, app.local.busy && app.local.freeing);
 }
 
-fn free_memory(ui: &mut egui::Ui, app: &mut App) {
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        if ui.add_enabled(!app.local.busy, secondary("Bebaskan")).clicked() {
-            app.local.freed = None;
-            app.start(Job::FreeMemory);
-        }
-        match &app.local.freed {
-            Some(Ok(freed)) => ui.colored_label(OK, format!("{} lega", bytes(*freed))),
-            Some(Err(error)) => ui.colored_label(HOT, error),
-            None => ui.label(""),
-        };
-    });
+fn free_memory(ui: &mut egui::Ui, app: &mut App, button: egui::Button, released: Released) {
+    if ui.add_enabled(!app.local.busy, button).clicked() {
+        app.local.freed = None;
+        app.start(Job::FreeMemory);
+    }
+    match &app.local.freed {
+        Some(Ok(freed)) => ui.colored_label(OK, format!("{} lega", counted(*freed, released.progress))),
+        Some(Err(error)) => ui.colored_label(HOT, error),
+        None => ui.label(""),
+    };
+}
+
+/// Counts up to `value` in the first half of `progress`.
+fn counted(value: u64, progress: f32) -> String {
+    bytes((value as f64 * f64::from(motion::ease_out(progress * 2.0))) as u64)
 }
 
 /// Reaches down to `bottom` if its content is shorter.
@@ -247,11 +296,15 @@ fn storage_panel(ui: &mut egui::Ui, app: &mut App, bottom: f32) {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(format!("{letter}:"));
+                if let (color, Some(word)) = fullness(usage.share()) {
+                    ui.label(RichText::new(icons::WARNING).font(theme::icon(14.0)).color(color));
+                    ui.label(dim(word).color(color));
+                }
                 right(ui, |ui| {
                     ui.label(dim(format!("{} kosong", bytes(usage.total - usage.used))));
                 });
             });
-            meter(ui, usage.share());
+            meter(ui, usage.share(), Released::default(), false);
             ui.label(dim(format!("{} dari {}", bytes(usage.used), bytes(usage.total))));
         }
     });
@@ -290,7 +343,7 @@ pub fn performance(ui: &mut egui::Ui, app: &mut App) {
                                 ui.label(RichText::new(rpm).font(theme::display(17.0)));
                             });
                         });
-                        tachometer(ui, rpm.map_or(0.0, |rpm| rpm as f32 / MAX_RPM));
+                        fan_speed(ui, rpm);
                     }
                 });
             }
@@ -324,6 +377,16 @@ fn mode_tile(ui: &mut egui::Ui, mode: &Mode, current: bool, enabled: bool) -> bo
         let hint = dim(mode.hint).color(color);
         ui.add(egui::Label::new(hint).selectable(false).wrap());
     });
+    let changed = motion::after_change(ui, response.id.with("mode"), current, 0.8);
+    if let Some(share) = changed.filter(|_| current) {
+        motion::sheen(ui.painter(), rect, theme::RADIUS, share);
+        // A wave from the icon, clipped to the tile.
+        let icon = inner.left_top() + vec2(11.0, 11.0);
+        let light = TEXT.gamma_multiply(0.5 * (1.0 - share));
+        let radius = 12.0 + 60.0 * motion::ease_out(share);
+        let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+        painter.circle_stroke(icon, radius, Stroke::new(2.0, light));
+    }
     focus_ring(ui, &response, rect);
     response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
@@ -351,7 +414,12 @@ fn fan_curve(ui: &mut egui::Ui, app: &mut App, status: &Status, height: f32) {
             Fan::Gpu => s.gpu_temp,
         });
         let mut draft = app.draft.clone().unwrap_or(Profile::STOCK);
-        curve_editor(ui, &mut draft, fan, temp, height, &mut app.dragged_step);
+        let stock = status
+            .snapshot
+            .as_ref()
+            .and_then(|s| fan.factory(&s.curve(fan)?.temps))
+            .unwrap_or(fan.stock());
+        curve_editor(ui, &mut draft, fan, stock, temp, height, &mut app.dragged_step);
         ui.label(dim("Geser titik untuk mengatur kipas. Garis abu-abu adalah batas terendah."));
         ui.horizontal(|ui| {
             let presets = [
@@ -455,14 +523,12 @@ fn setting(ui: &mut egui::Ui, icon: &str, name: &str, hint: &str, control: impl 
 
 pub fn tools(ui: &mut egui::Ui, app: &mut App) {
     ui.label(title("Alat"));
+    memory_hero(ui, app);
     split(
         ui,
         app,
         |ui, app| panel(ui, |ui| cleanup(ui, app)),
-        |ui, app, _| {
-            memory_panel(ui, app);
-            ui.label(dim("Program yang butuh memori akan mengambilnya lagi, jadi angkanya bisa naik pelan-pelan."));
-        },
+        storage_panel,
     );
 }
 
@@ -497,11 +563,15 @@ fn cleanup(ui: &mut egui::Ui, app: &mut App) {
             });
         });
         let share = size.map_or(0.0, |size| size as f32 / largest as f32);
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
+        let share = motion::glide(ui, response.id, share);
         ui.painter().rect_filled(rect, 2, WELL);
         let filled = Rect::from_min_size(rect.min, vec2(rect.width() * share, rect.height()));
         let color = if app.selected[index] { ACCENT } else { TEXT_DIM };
         ui.painter().rect_filled(filled, 2, color);
+        if app.local.busy && !app.local.freeing {
+            motion::busy(ui, rect);
+        }
     }
     ui.add_space(8.0);
     cleanup_buttons(ui, app);
@@ -515,6 +585,7 @@ fn cleanup_buttons(ui: &mut egui::Ui, app: &mut App) {
         .sizes
         .as_ref()
         .map(|sizes| sizes.iter().filter(|(junk, _)| selected.contains(junk)).map(|(_, size)| size).sum());
+    let progress = motion::after_change(ui, egui::Id::new("cleaned"), app.local.cleaned, 2.0);
     ui.horizontal(|ui| {
         if app.local.busy {
             ui.spinner();
@@ -547,7 +618,7 @@ fn cleanup_buttons(ui: &mut egui::Ui, app: &mut App) {
             app.start(Job::Scan);
         }
         if let Some(cleaned) = app.local.cleaned {
-            ui.colored_label(OK, format!("{} dihapus", bytes(cleaned)));
+            ui.colored_label(OK, format!("{} dihapus", counted(cleaned, progress.unwrap_or(1.0))));
         }
     });
 }
