@@ -2,6 +2,7 @@
 
 mod curve;
 mod graph;
+mod motion;
 mod pages;
 mod widgets;
 
@@ -48,6 +49,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             // Leaves room for the scroll bar, so that nothing moves when it appears.
             ui.set_width(ui.available_width() - 8.0);
             messages(ui, app);
+            if let Some(share) = motion::after_change(ui, egui::Id::new("page"), app.page as u8, 0.2) {
+                ui.set_opacity(0.3 + 0.7 * motion::ease_out(share));
+            }
             match app.page {
                 Page::Home => pages::home(ui, app),
                 Page::Performance => pages::performance(ui, app),
