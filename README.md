@@ -39,6 +39,23 @@ menu shortcut. Close the app before you update it. To remove the service and the
 
 Then delete `C:\Program Files\dragon-rs`.
 
+### Open the window at logon
+
+The service already starts with Windows. To open the window at logon too, without a UAC prompt, run
+this in an elevated PowerShell:
+
+```powershell
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+Register-ScheduledTask -TaskName 'Dragon RS' `
+  -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $user) `
+  -Action (New-ScheduledTaskAction -Execute 'C:\Program Files\dragon-rs\dragon-rs.exe') `
+  -Principal (New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest) `
+  -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero))
+```
+
+`uninstall` does not remove this task. To remove it, run
+`Unregister-ScheduledTask -TaskName 'Dragon RS'`.
+
 ## Not verified
 
 - A custom fan curve under long heavy load and after sleep
