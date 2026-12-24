@@ -185,6 +185,7 @@ impl App {
 
     fn start(&mut self, job: Job) {
         self.confirm_clean = false;
+        self.local.freeing = matches!(job, Job::FreeMemory);
         self.local.busy = self.jobs.send(job).is_ok();
     }
 }
