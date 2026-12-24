@@ -78,10 +78,26 @@ appear as a banner on top of every page. Pages have a wide column and a 272 wide
    power mode across the bottom.
 2. **Performa**: a tile per power mode, the draggable fan curve and fan speeds.
 3. **Perangkat**: one list of settings, each with its control at the right.
-4. **Alat**: disk cleanup, which shows sizes first and asks before deleting, and memory release.
+4. **Alat**: a large memory release panel with a round meter; below it the disk cleanup, which shows
+   sizes first and asks before deleting, and the storage.
 5. **Info**: hardware list and storage.
 
-Animations last 0.16 s and follow the "Animation effects" switch of Windows.
+## Motion
+
+`src/ui/motion.rs` holds the helpers. Every movement shows a cause, ends by itself except for the
+fans, and stands still when "Animation effects" is off in Windows. Controls take 0.16 s.
+
+- Fan speed: a fan symbol turns beside the rev counter, faster with more RPM. Users took the red end
+  of the strip for a temperature, so it also carries the word "Kipas".
+- Memory release: the meter falls, the freed part stays green and then shrinks, the number counts up.
+- Power mode: a band of light crosses the new choice; on its tile a wave leaves the icon.
+- Storage: meters fill up when they come into view. From 85 % the drive says "Hampir penuh", from
+  95 % "Penuh"; the meter then pulses three times and rests.
+- Disk cleanup: a band of light runs over the bars during the work; bars and totals move to the
+  new size.
+
+Readouts draw at most 30 frames per second, because this laptop runs hot. Measured on 2026-12-25 on
+the first page: about 7 % of one core, against 35 % when changes were drawn at the full 144 Hz.
 
 ## States
 
@@ -102,7 +118,7 @@ prompt only; no MSI artwork was used as a reference.
 ## egui mapping
 
 `src/theme.rs` holds the tokens and fonts, `src/ui/widgets.rs` the painted controls (choice,
-switch, rev counter, meter), `src/ui/graph.rs` the graph and `src/ui/curve.rs` the fan curve.
+switch, fan, rev counter, meters), `src/ui/motion.rs` the movement, `src/ui/graph.rs` the graph and `src/ui/curve.rs` the fan curve.
 
 ## Non-goals
 
