@@ -1,11 +1,14 @@
 //! Hand-painted controls and readouts shared by the pages.
 
+use std::f32::consts::{PI, TAU};
+
 use eframe::egui::{
-    self, pos2, vec2, Align2, Button, Color32, FontId, Rect, Response, RichText, Sense, Stroke,
-    StrokeKind, WidgetInfo, WidgetType,
+    self, pos2, vec2, Align2, Button, Color32, FontId, Rect, Response, RichText, Sense, Shape,
+    Stroke, StrokeKind, WidgetInfo, WidgetType,
 };
 
-use crate::theme::{self, ACCENT, HOVER, PANEL, RAISED, TEXT, TEXT_DIM, WELL};
+use super::motion;
+use crate::theme::{self, ACCENT, HOVER, HOT, OK, PANEL, RAISED, TEXT, TEXT_DIM, WARN, WELL};
 
 pub mod icons {
     pub const HOME: &str = "\u{E80F}";
@@ -88,6 +91,9 @@ pub fn segmented<T: Copy + PartialEq>(
         let time = ui.style().animation_time;
         let x = ui.ctx().animate_value_with_time(id, index as f32, time);
         ui.painter().rect_filled(segment(x), theme::RADIUS_CONTROL, HOVER);
+        if let Some(share) = motion::after_change(ui, id.with("choice"), index, 0.6) {
+            motion::sheen(ui.painter(), segment(x), theme::RADIUS_CONTROL, share);
+        }
     }
     let mut chosen = None;
     for (index, (value, name)) in options.iter().enumerate() {
@@ -144,12 +150,59 @@ pub fn swatch(ui: &mut egui::Ui, name: &str, color: [u8; 3], current: bool, enab
     response.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
+/// Full scale of the rev counters; the fans reach about 7600 RPM.
+const MAX_RPM: f32 = 8000.0;
+/// Turns per second of the fan symbol at full scale; the real speed would only flicker.
+const MAX_TURNS: f32 = 2.5;
+
+/// The speed of a fan: a turning fan, so the strip is not taken for a temperature, and a rev
+/// counter.
+pub fn fan_speed(ui: &mut egui::Ui, rpm: Option<u32>) {
+    let share = rpm.map_or(0.0, |rpm| (rpm as f32 / MAX_RPM).min(1.0));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        fan(ui, share);
+        tachometer(ui, share);
+    });
+}
+
+fn fan(ui: &mut egui::Ui, share: f32) {
+    const BLADES: usize = 5;
+    let (rect, response) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+    let now = ui.input(|input| input.time);
+    let (mut turn, last) = ui.data(|data| data.get_temp(response.id)).unwrap_or((0.0f32, now));
+    if share > 0.0 && motion::enabled(ui) {
+        // A long pause, such as another page, must not become a jump.
+        let passed = (now - last).min(0.1) as f32;
+        turn = (turn + passed * share * MAX_TURNS).fract();
+        motion::next_frame(ui);
+    }
+    ui.data_mut(|data| data.insert_temp(response.id, (turn, now)));
+
+    let color = if share > 0.0 { TEXT } else { TEXT_DIM };
+    let center = rect.center();
+    let radius = rect.width() / 2.0 - 1.0;
+    let painter = ui.painter();
+    painter.circle_stroke(center, radius, Stroke::new(1.5, TEXT_DIM));
+    for blade in 0..BLADES {
+        let direction = egui::emath::Rot2::from_angle((turn + blade as f32 / BLADES as f32) * TAU);
+        // An ellipse beside the hub, tilted like a real blade.
+        let tilt = egui::emath::Rot2::from_angle(0.6);
+        let outline = (0..14).map(|index| {
+            let (sin, cos) = (index as f32 / 14.0 * TAU).sin_cos();
+            let point = tilt * vec2(cos * 0.36, sin * 0.19) + vec2(0.52, 0.0);
+            center + direction * (point * radius)
+        });
+        painter.add(Shape::convex_polygon(outline.collect(), color, Stroke::NONE));
+    }
+    painter.circle_filled(center, radius * 0.2, color);
+}
+
 /// A rev counter: lit segments up to `share`, the last fifth in the accent colour.
-pub fn tachometer(ui: &mut egui::Ui, share: f32) {
+fn tachometer(ui: &mut egui::Ui, share: f32) {
     const STEP: f32 = 8.0;
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
-    let time = ui.style().animation_time * 2.0;
-    let share = ui.ctx().animate_value_with_time(response.id, share.clamp(0.0, 1.0), time);
+    let share = motion::glide(ui, response.id, share.clamp(0.0, 1.0));
     let count = (rect.width() / STEP).floor().max(1.0) as usize;
     let step = rect.width() / count as f32;
     for index in 0..count {
@@ -167,18 +220,94 @@ pub fn tachometer(ui: &mut egui::Ui, share: f32) {
     }
 }
 
-pub fn meter(ui: &mut egui::Ui, share: f32) {
+/// Colour and word of a full memory or drive.
+pub fn fullness(share: f32) -> (Color32, Option<&'static str>) {
+    match share {
+        s if s < 0.85 => (TEXT, None),
+        s if s < 0.95 => (WARN, Some("Hampir penuh")),
+        _ => (HOT, Some("Penuh")),
+    }
+}
+
+/// The share and colour to draw: it fills up when it comes into view, and pulses three times
+/// if it is nearly full.
+fn filling(ui: &egui::Ui, id: egui::Id, share: f32) -> (f32, Color32) {
+    const FILL: f32 = 0.7;
+    const PULSE: f32 = 1.2;
+    let (color, warning) = fullness(share);
+    let limit = if warning.is_some() { FILL + 3.0 * PULSE } else { FILL };
+    let shown = motion::since_shown(ui, id.with("shown"), limit);
+    let share = motion::glide(ui, id, share.clamp(0.0, 1.0)) * motion::ease_out(shown / FILL);
+    let pulse = ((shown - FILL).max(0.0) / PULSE * PI).sin().abs();
+    (share, if warning.is_some() { color.gamma_multiply(1.0 - 0.6 * pulse) } else { color })
+}
+
+/// What an action just released, as a share of the whole; it shrinks and fades away.
+#[derive(Clone, Copy, Default)]
+pub struct Released {
+    pub share: f32,
+    /// From 0 to 1.
+    pub progress: f32,
+}
+
+impl Released {
+    fn color(self) -> Color32 {
+        OK.gamma_multiply(1.0 - self.progress * self.progress)
+    }
+
+    fn left(self) -> f32 {
+        self.share * (1.0 - motion::ease_out(self.progress * 2.0 - 1.0))
+    }
+}
+
+pub fn meter(ui: &mut egui::Ui, share: f32, released: Released, busy: bool) {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
-    let time = ui.style().animation_time * 2.0;
-    let share = ui.ctx().animate_value_with_time(response.id, share.clamp(0.0, 1.0), time);
-    let color = match share {
-        s if s < 0.85 => TEXT,
-        s if s < 0.95 => theme::WARN,
-        _ => theme::HOT,
+    let (share, color) = filling(ui, response.id, share);
+    let part = |share: f32| {
+        Rect::from_min_size(rect.min, vec2(rect.width() * share.min(1.0), rect.height()))
     };
     ui.painter().rect_filled(rect, 3, WELL);
-    let filled = Rect::from_min_size(rect.min, vec2(rect.width() * share, rect.height()));
-    ui.painter().rect_filled(filled, 3, color);
+    if released.share > 0.0 {
+        ui.painter().rect_filled(part(share + released.left()), 3, released.color());
+    }
+    ui.painter().rect_filled(part(share), 3, color);
+    if busy {
+        motion::busy(ui, rect);
+    }
+}
+
+/// A large round meter with the share in its middle.
+pub fn ring(ui: &mut egui::Ui, name: &str, share: f32, released: Released, busy: bool) {
+    const SIZE: f32 = 184.0;
+    const WIDTH: f32 = 14.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(SIZE, SIZE), Sense::hover());
+    let percent = format!("{:.0}%", share * 100.0);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, format!("{name}: {percent}")));
+    let (share, color) = filling(ui, response.id, share);
+    let center = rect.center();
+    let radius = (SIZE - WIDTH) / 2.0;
+    let painter = ui.painter();
+    let arc = |from: f32, to: f32, color: Color32| {
+        let steps = ((to - from) * 96.0).ceil().max(1.0) as usize;
+        let at = |turn: f32| center + radius * egui::Vec2::angled((turn - 0.25) * TAU);
+        let points = (0..=steps).map(|step| at(egui::lerp(from..=to, step as f32 / steps as f32)));
+        painter.add(Shape::line(points.collect(), Stroke::new(WIDTH, color)));
+    };
+    arc(0.0, 1.0, WELL);
+    if released.share > 0.0 {
+        arc(share, (share + released.left()).min(1.0), released.color());
+    }
+    if share > 0.0 {
+        arc(0.0, share, color);
+    }
+    if busy && motion::enabled(ui) {
+        let turn = (ui.input(|input| input.time) / 0.9).fract() as f32;
+        arc(turn, turn + 0.12, TEXT_DIM);
+        motion::next_frame(ui);
+    }
+    painter.text(center, Align2::CENTER_CENTER, percent, theme::display(46.0), TEXT);
+    let below = center + vec2(0.0, 34.0);
+    painter.text(below, Align2::CENTER_CENTER, "terpakai", FontId::proportional(theme::SIZE_CAPTION), TEXT_DIM);
 }
 
 /// Bytes with a decimal comma, as written in Indonesian.
@@ -199,6 +328,33 @@ pub fn thousands(value: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How far the fan turned in one second, and whether it still moves.
+    fn turned(share: f32, animation_time: f32) -> (f32, bool) {
+        let (turns, moving) = motion::tests::frames(31, animation_time, |ui, _| {
+            let id = ui.next_auto_id();
+            fan(ui, share);
+            ui.data(|data| data.get_temp::<(f32, f64)>(id)).unwrap().0
+        });
+        (turns[30], moving)
+    }
+
+    #[test]
+    fn the_fan_turns_with_its_speed_and_rests_when_stopped() {
+        for share in [0.1, 0.3] {
+            let (turn, moving) = turned(share, 0.16);
+            assert!((turn - share * MAX_TURNS).abs() < 0.02 && moving, "{share}: {turn}");
+        }
+        assert_eq!(turned(0.0, 0.16), (0.0, false));
+        assert_eq!(turned(0.3, 0.0), (0.0, false), "animations are off in Windows");
+    }
+
+    #[test]
+    fn only_a_nearly_full_drive_gets_a_warning() {
+        assert_eq!(fullness(0.84).1, None);
+        assert_eq!(fullness(0.85), (WARN, Some("Hampir penuh")));
+        assert_eq!(fullness(0.95), (HOT, Some("Penuh")));
+    }
 
     #[test]
     fn numbers_are_written_the_indonesian_way() {
