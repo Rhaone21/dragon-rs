@@ -116,6 +116,8 @@ impl<H: Hardware> Controller<H> {
                 self.set_power(mode).map_err(|e| e.to_string())?;
                 self.power_mode = Some(mode);
                 self.power_pending = false;
+                // The firmware now loads another curve; that is not another program.
+                self.reapplied = 0;
             }
             Request::Webcam(on) => self.set_webcam(on).map_err(|e| e.to_string())?,
             Request::Light(light) => {
@@ -280,16 +282,20 @@ impl<H: Hardware> Controller<H> {
         self.write_settings(&Profile::STOCK, false)
     }
 
-    /// Writes the values that differ, then reads everything back.
+    /// Writes the values that differ, then reads everything back. An unknown factory curve
+    /// takes no custom profile, and a restore leaves its duties alone.
     fn write_settings(&mut self, profile: &Profile, custom: bool) -> Result<(), Error> {
         let before = self.hardware.read()?;
         let mode = before.fan_mode.ok_or("fan mode is unreadable")?;
         for fan in Fan::ALL {
             let curve = before.curve(fan).ok_or("fan curve is unreadable")?;
-            if custom && curve.temps != fan.stock().temps {
-                return Err(format!("{fan:?} fan thresholds are not the stock ones").into());
-            }
-            for (step, duty) in profile.duties(fan).iter().enumerate() {
+            let Some(factory) = fan.factory(&curve.temps) else {
+                if custom {
+                    return Err(format!("unknown {fan:?} fan thresholds: {:?}", curve.temps).into());
+                }
+                continue;
+            };
+            for (step, duty) in profile.duties_on(fan, factory).iter().enumerate() {
                 if curve.duties[step] != *duty {
                     self.hardware.write(Register::Duty(fan, step), *duty)?;
                 }
@@ -300,9 +306,7 @@ impl<H: Hardware> Controller<H> {
             self.hardware.write(Register::Mode, target)?;
         }
         let after = self.hardware.read()?;
-        let duties_match =
-            Fan::ALL.iter().all(|f| after.curve(*f).is_some_and(|c| c.duties == *profile.duties(*f)));
-        if !duties_match || after.fan_mode != Some(target) {
+        if !has_duties(profile, &after, custom) || after.fan_mode != Some(target) {
             return Err("the firmware did not keep the fan settings".into());
         }
         Ok(())
@@ -311,16 +315,24 @@ impl<H: Hardware> Controller<H> {
 
 fn is_active(profile: &Profile, snapshot: &Snapshot) -> bool {
     snapshot.fan_mode.is_some_and(|mode| mode & 0xC0 == 0x80)
-        && Fan::ALL
-            .iter()
-            .all(|f| snapshot.curve(*f).is_some_and(|c| c.duties == *profile.duties(*f)))
+        && has_duties(profile, snapshot, true)
+}
+
+fn has_duties(profile: &Profile, snapshot: &Snapshot, custom: bool) -> bool {
+    Fan::ALL.into_iter().all(|fan| {
+        snapshot.curve(fan).is_some_and(|curve| match fan.factory(&curve.temps) {
+            Some(factory) => curve.duties == profile.duties_on(fan, factory),
+            None => !custom,
+        })
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        fan::{STOCK_CPU, STOCK_GPU},
+        decode::FanCurve,
+        fan::{SPORT_CPU, STOCK_CPU, STOCK_GPU},
     };
 
     struct Fake {
@@ -386,7 +398,15 @@ mod tests {
                 Register::Duty(Fan::Cpu, i) => self.state.cpu_curve.as_mut().unwrap().duties[i] = value,
                 Register::Duty(Fan::Gpu, i) => self.state.gpu_curve.as_mut().unwrap().duties[i] = value,
                 Register::Mode => self.state.fan_mode = Some(value),
-                Register::Power => self.state.power_mode = PowerMode::from_raw(value),
+                Register::Power => {
+                    self.state.power_mode = PowerMode::from_raw(value);
+                    // The firmware loads its CPU curve for the new mode.
+                    let sport = matches!(
+                        self.state.power_mode,
+                        Some(PowerMode::Sport | PowerMode::Extreme)
+                    );
+                    self.state.cpu_curve = Some(if sport { SPORT_CPU } else { STOCK_CPU });
+                }
                 Register::Devices => self.state.devices = Some(value | 0x40),
             }
             Ok(())
@@ -424,6 +444,53 @@ mod tests {
         for _ in 0..count {
             c.tick();
         }
+    }
+
+    #[test]
+    fn a_profile_works_in_every_power_mode() {
+        for mode in PowerMode::ALL {
+            let mut c = idle();
+            c.handle(Request::Power(mode)).unwrap();
+            let factory = c.hardware.state.cpu_curve.clone();
+            c.handle(Request::SetProfile(cool())).unwrap();
+            assert!(is_active(&cool(), &c.hardware.state), "{mode:?}");
+            c.handle(Request::Automatic).unwrap();
+            assert_eq!(c.hardware.state.cpu_curve, factory, "{mode:?}");
+            assert_eq!(c.hardware.state.fan_mode, Some(13));
+        }
+    }
+
+    #[test]
+    fn a_profile_never_cools_less_than_the_sport_curve() {
+        let mut c = idle();
+        c.handle(Request::Power(PowerMode::Sport)).unwrap();
+        let mut weak = Profile::STOCK;
+        weak.set(Fan::Cpu, 6, 90);
+        c.handle(Request::SetProfile(weak)).unwrap();
+        assert_eq!(c.hardware.state.cpu_curve, Some(SPORT_CPU));
+    }
+
+    #[test]
+    fn a_profile_survives_many_power_mode_changes() {
+        let mut c = active();
+        for _ in 0..5 {
+            for mode in [PowerMode::Sport, PowerMode::Balanced] {
+                c.handle(Request::Power(mode)).unwrap();
+                c.tick();
+                assert!(is_active(&cool(), &c.hardware.state), "{mode:?}");
+            }
+        }
+        assert_eq!(c.status.profile, Some(cool()));
+    }
+
+    #[test]
+    fn an_unknown_factory_curve_is_left_alone() {
+        let mut c = idle();
+        let unknown = FanCurve { temps: [40, 50, 60, 70, 80, 90], duties: [0, 90, 91, 92, 93, 94, 95] };
+        c.hardware.state.cpu_curve = Some(unknown.clone());
+        assert!(c.handle(Request::SetProfile(cool())).is_err());
+        assert_eq!(c.hardware.state.cpu_curve, Some(unknown));
+        assert!(!c.restore_pending);
     }
 
     #[test]
@@ -620,5 +687,45 @@ mod tests {
         let light = Light { level: 3, color: [255; 3] };
         assert!(c.handle(Request::Light(light)).is_err());
         assert_eq!(c.saved().light, None);
+    }
+
+    /// Changes the power mode and the fan curve of this laptop, then puts both back.
+    #[test]
+    #[ignore = "writes to the real hardware"]
+    fn live_profile_follows_the_power_mode() {
+        use std::{thread::sleep, time::Duration};
+        let laptop = crate::sensors::Laptop::open().unwrap();
+        let mut c = Controller::new(laptop, "live".into(), Saved::default());
+        let start = c.hardware.read().unwrap();
+        assert_eq!(start.fan_mode.map(|mode| mode & 0xC0), Some(0), "a custom curve is active");
+        let original = start.power_mode.expect("known power mode");
+        let watch = |c: &mut Controller<_>, label: &str, seconds| {
+            for _ in 0..seconds / 2 {
+                sleep(Duration::from_secs(2));
+                c.tick();
+                let s = c.status.snapshot.as_ref().unwrap();
+                println!("{label}: {:?} fan={:?} {:?} rpm={:?} notice={:?}",
+                    s.power_mode, s.fan_mode, s.cpu_curve, s.cpu_rpm, c.status.notice);
+            }
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            c.handle(Request::Power(PowerMode::Sport)).unwrap();
+            watch(&mut c, "sport", 4);
+            c.handle(Request::SetProfile(cool())).unwrap();
+            watch(&mut c, "sport+profile", 6);
+            assert!(is_active(&cool(), c.status.snapshot.as_ref().unwrap()));
+            c.handle(Request::Power(PowerMode::Balanced)).unwrap();
+            watch(&mut c, "balanced+profile", 12);
+            assert!(is_active(&cool(), &c.hardware.read().unwrap()));
+        }));
+        let power = c.handle(Request::Power(original));
+        let automatic = c.handle(Request::Automatic);
+        watch(&mut c, "restored", 10);
+        power.unwrap();
+        automatic.unwrap();
+        result.unwrap();
+        let end = c.hardware.read().unwrap();
+        assert_eq!((end.power_mode, end.fan_mode), (start.power_mode, start.fan_mode));
+        assert_eq!((end.cpu_curve, end.gpu_curve), (start.cpu_curve, start.gpu_curve));
     }
 }
