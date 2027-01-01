@@ -1,6 +1,6 @@
 [package]
 name = "dragon-rs"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Lightweight hardware monitor and fan control for the MSI GL65 Leopard 10SEK"
 default-run = "dragon-rs"
