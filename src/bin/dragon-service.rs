@@ -15,6 +15,7 @@ use std::{
 
 use dragon_rs::{
     control::{Controller, Request, Response, Saved},
+    history::{self, Recorder},
     ipc::Server,
     sensors::Laptop,
 };
@@ -100,6 +101,10 @@ fn run(tx: mpsc::Sender<Event>, rx: mpsc::Receiver<Event>) -> Result<()> {
 fn drive_hardware(rx: &mpsc::Receiver<Event>) -> Result<()> {
     let store = std::env::current_exe()?.with_file_name("settings.json");
     let mut saved = load(&store);
+    let records = store.with_file_name("history.csv");
+    // Not fatal, like every other problem with the records: cooling matters more.
+    let _ = history::trim(&records, history::now());
+    let mut recorder = Recorder::default();
     let mut controller: std::result::Result<Controller<Laptop>, String> = Err("starting".into());
     let mut next_tick = Instant::now();
     loop {
@@ -117,12 +122,22 @@ fn drive_hardware(rx: &mpsc::Receiver<Event>) -> Result<()> {
                 }
             }
             Ok(Event::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(record) = recorder.finish() {
+                    let _ = history::append(&records, &record);
+                }
                 return controller.map_or(Ok(()), |mut c| c.stop());
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 next_tick = Instant::now() + INTERVAL;
                 match &mut controller {
-                    Ok(controller) => controller.tick(),
+                    Ok(controller) => {
+                        controller.tick();
+                        let snapshot = controller.status().snapshot.as_ref();
+                        let record = snapshot.and_then(|s| recorder.add(history::now(), s));
+                        if let Some(record) = record {
+                            let _ = history::append(&records, &record);
+                        }
+                    }
                     // WMI may not be ready at boot, so keep trying.
                     Err(_) => {
                         controller = Laptop::open().map_err(|e| e.to_string()).map(|laptop| {
