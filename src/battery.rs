@@ -1,6 +1,6 @@
 //! Battery health from the Windows battery driver. Read only; the firmware is not touched.
 
-use std::{io, mem::size_of, ptr};
+use std::{fs, io, mem::size_of, os::windows::process::CommandExt, process::Command, ptr};
 
 use windows_sys::Win32::{
     Devices::DeviceAndDriverInstallation::{
@@ -14,6 +14,7 @@ use windows_sys::Win32::{
             BATTERY_QUERY_INFORMATION, BATTERY_UNKNOWN_CAPACITY, GUID_DEVICE_BATTERY,
             IOCTL_BATTERY_QUERY_INFORMATION, IOCTL_BATTERY_QUERY_TAG,
         },
+        Threading::CREATE_NO_WINDOW,
         IO::DeviceIoControl,
     },
 };
@@ -49,6 +50,77 @@ impl Battery {
 /// The first battery that reports its capacity.
 pub fn battery() -> Option<Battery> {
     paths().iter().find_map(|path| Battery::new(&query(path).ok()?))
+}
+
+/// The capacity at one time in the past.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Past {
+    /// Local date as `2026-12-31`.
+    pub date: String,
+    pub health: f32,
+}
+
+/// What Windows itself has noted about the capacity, oldest first. Its battery report is the only
+/// source, and only exists as a file.
+pub fn history() -> io::Result<Vec<Past>> {
+    let path = std::env::temp_dir().join(format!("dragon-rs-battery-{}.xml", std::process::id()));
+    let status = Command::new("powercfg")
+        .args(["/batteryreport", "/xml", "/output"])
+        .arg(&path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()?;
+    let report = fs::read_to_string(&path);
+    let _ = fs::remove_file(&path);
+    if !status.success() {
+        return Err(io::Error::other("powercfg failed"));
+    }
+    Ok(parse_history(&report?))
+}
+
+/// Evenly spaced values from the first date to the last one; Windows notes them irregularly. A
+/// capacity counts until the next one is noted.
+pub fn evenly(history: &[Past], count: usize) -> Vec<Past> {
+    let days: Vec<i64> = history.iter().filter_map(|past| day_number(&past.date)).collect();
+    let (Some(first), Some(last)) = (days.first(), days.last()) else { return Vec::new() };
+    if days.len() != history.len() || count < 2 || last <= first {
+        return history.to_vec();
+    }
+    let steps = count as i64 - 1;
+    (0..count as i64)
+        .map(|index| {
+            let day = first + (last - first) * index / steps;
+            history[days.partition_point(|noted| *noted <= day).max(1) - 1].clone()
+        })
+        .collect()
+}
+
+/// Days since a fixed date, for a date such as `2026-12-31`.
+fn day_number(date: &str) -> Option<i64> {
+    let mut parts = date.split('-').map(str::parse::<i64>);
+    let (year, month, day) = (parts.next()?.ok()?, parts.next()?.ok()?, parts.next()?.ok()?);
+    // The year begins in March here, so that the leap day is its last one.
+    let (year, month) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    Some(year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + day)
+}
+
+fn parse_history(report: &str) -> Vec<Past> {
+    report
+        .split("<HistoryEntry")
+        .skip(1)
+        .filter_map(|entry| {
+            let entry = &entry[..entry.find('>')?];
+            let value = |name: &str| {
+                // Windows puts every attribute on its own line.
+                entry.split_ascii_whitespace().find_map(|part| {
+                    part.strip_prefix(name)?.strip_prefix("=\"")?.split('"').next()
+                })
+            };
+            let date = value("LocalStartDate")?.get(..10)?.to_string();
+            let full: f32 = value("FullChargeCapacity")?.parse().ok()?;
+            let design: f32 = value("DesignCapacity")?.parse().ok()?;
+            (full > 0.0 && design > 0.0).then(|| Past { date, health: (full / design).min(1.0) })
+        })
+        .collect()
 }
 
 /// The paths of the battery devices, each ending in a zero.
@@ -152,6 +224,37 @@ mod tests {
         assert_eq!(Battery::new(&info(BATTERY_UNKNOWN_CAPACITY, 51_368, 0)), None);
         let relative = BATTERY_INFORMATION { Capabilities: BATTERY_CAPACITY_RELATIVE, ..info(73, 100, 0) };
         assert_eq!(Battery::new(&relative), None);
+    }
+
+    #[test]
+    fn the_report_gives_the_health_per_date() {
+        let report = r#"<History><HistoryEntry StartDate="2022-06-13T11:36:29Z" LocalStartDate="2022-06-13T18:36:29"
+                DesignCapacity="51368" FullChargeCapacity="40996" CycleCount="0" />
+            <HistoryEntry StartDate="x" LocalStartDate="2022-06-20T12:35:46" DesignCapacity="51368" FullChargeCapacity="0" /></History>"#;
+        let history = parse_history(report);
+        assert_eq!(history.len(), 1, "an empty capacity is no reading");
+        assert_eq!((history[0].date.as_str(), (history[0].health * 100.0).round()), ("2022-06-13", 80.0));
+    }
+
+    #[test]
+    fn values_are_spread_evenly_over_the_dates() {
+        assert_eq!(day_number("2024-03-01").unwrap() - day_number("2024-02-28").unwrap(), 2);
+        assert_eq!(day_number("2027-01-01").unwrap() - day_number("2026-01-01").unwrap(), 365);
+        let past = |date: &str, health| Past { date: date.into(), health };
+        let history = [past("2026-01-01", 0.9), past("2026-01-02", 0.8), past("2026-01-11", 0.7)];
+        let values: Vec<f32> = evenly(&history, 3).iter().map(|past| past.health).collect();
+        assert_eq!(values, [0.9, 0.8, 0.7]);
+        assert_eq!(evenly(&history, 11).len(), 11);
+        assert_eq!(evenly(&history[..1], 5).len(), 1);
+        assert!(evenly(&[], 5).is_empty());
+    }
+
+    #[test]
+    fn windows_has_a_history() {
+        let history = history().unwrap();
+        println!("{} entries, {:?} to {:?}", history.len(), history.first(), history.last());
+        assert!(!history.is_empty());
+        assert!(history.is_sorted_by(|a, b| a.date <= b.date));
     }
 
     #[test]
