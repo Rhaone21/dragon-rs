@@ -6,6 +6,8 @@ mod motion;
 mod pages;
 mod widgets;
 
+pub use graph::BATTERY_POINTS;
+
 use eframe::egui::{self, vec2, Align2, FontId, RichText, Sense, WidgetInfo, WidgetType};
 use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 
@@ -22,6 +24,14 @@ pub enum Page {
     Device,
     Tools,
     Info,
+}
+
+/// Time span of the temperature graph.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Range {
+    Live,
+    Day,
+    Month,
 }
 
 impl Page {
@@ -118,6 +128,9 @@ fn messages(ui: &mut egui::Ui, app: &App) {
         if let Some(notice) = &status.notice {
             ui.colored_label(WARN, notice);
         }
+        if let Some(heat) = &status.heat {
+            ui.colored_label(WARN, crate::heat_text(heat));
+        }
     }
 }
 
@@ -141,7 +154,7 @@ fn no_service(ui: &mut egui::Ui) {
     });
 }
 
-fn wide(text: &str) -> Vec<u16> {
+pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
@@ -206,5 +219,71 @@ mod tests {
         for index in [0, 1, 2] {
             click(&mut app, index);
         }
+    }
+
+    #[test]
+    fn every_state_of_the_new_panels_can_be_drawn() {
+        use dragon_rs::{battery::Past, games::Candidate, history::{now, Record}};
+        let (mut app, _requests) = app();
+        let mut status = status(1);
+        status.options.games = vec!["game.exe".into()];
+        status.game = Some("game.exe".into());
+        status.heat = Some(dragon_rs::control::Heat { program: Some(("game.exe".into(), 80)) });
+        app.status = Some(status);
+        let past = |date: &str| Past { date: date.into(), health: 0.8 };
+        app.local.battery_history = vec![past("2026-01-01"), past("2026-02-01")];
+        app.local.battery = Some(dragon_rs::battery::Battery { full: 8, design: 10, cycles: None });
+        let candidate = |name: &str| Candidate { program: name.into(), path: String::new() };
+        app.local.games = Some(vec![candidate("game.exe"), candidate("other.exe")]);
+        app.local.details = Some(dragon_rs::details::details());
+        (app.choose_games, app.show_details) = (true, true);
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        for records in [vec![], vec![Record { minute: now(), cpu: 70, cpu_max: 90, gpu_max: None, load: 20 }]] {
+            app.local.records = records;
+            for range in [Range::Live, Range::Day, Range::Month] {
+                app.range = range;
+                for (page, ..) in Page::ALL {
+                    app.page = page;
+                    // With the pointer over the graph, so that its label is drawn too.
+                    frame(&ctx, &mut app, vec![Event::PointerMoved(pos2(600.0, 320.0))]);
+                    frame(&ctx, &mut app, vec![]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_time_span_and_a_game_can_be_chosen_by_click() {
+        use dragon_rs::{control::Request, games::Candidate};
+        let (mut app, requests) = app();
+        app.status = Some(status(1));
+        let path = "D:\\game.exe".to_string();
+        app.local.games = Some(vec![Candidate { program: "game.exe".into(), path }]);
+        app.choose_games = true;
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        frame(&ctx, &mut app, vec![]);
+        // The height of the controls depends on the fonts, so look for them.
+        let mut heights = (100..400).step_by(10);
+        assert!(heights.any(|y| {
+            drag(&ctx, &mut app, pos2(570.0, y as f32), pos2(570.0, y as f32));
+            app.range == Range::Day
+        }));
+        app.page = Page::Performance;
+        for _ in 0..40 {
+            let wheel = Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -100.0),
+                modifiers: Modifiers::NONE,
+            };
+            frame(&ctx, &mut app, vec![Event::PointerMoved(pos2(900.0, 600.0)), wheel]);
+        }
+        let sent = (560..700).rev().step_by(10).find_map(|y| {
+            drag(&ctx, &mut app, pos2(150.0, y as f32), pos2(150.0, y as f32));
+            requests.try_recv().ok()
+        });
+        let Some(Request::SetOptions(options)) = sent else { panic!("{sent:?}") };
+        assert_eq!(options.games, ["game.exe"]);
     }
 }
