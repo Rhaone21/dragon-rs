@@ -74,14 +74,15 @@ An 88 wide rail on `BG` with five pages, and the battery and connection at its b
 appear as a banner on top of every page. Pages have a wide column and a 272 wide one.
 
 1. **Beranda**: CPU and GPU readouts with rev counters, the temperature graph with a line at
-   90 C and the values under the pointer; memory and storage at the right; the
-   power mode across the bottom.
+   90 C and the values under the pointer, over 5 minutes, 24 hours or 30 days; memory and storage
+   at the right; the power mode across the bottom.
 2. **Performa**: a tile per power mode, the draggable fan curve and fan speeds.
+   Below them the game profile: the chosen games, and a list to add from that is closed at first.
 3. **Perangkat**: one list of settings, each with its control at the right.
 4. **Alat**: a large memory release panel with a round meter; below it the disk cleanup, which shows
    sizes first and asks before deleting, and the storage.
-5. **Info**: hardware list; battery health and storage at the right. The health has a figure, a bar
-   and a word, so it does not depend on the colour alone.
+5. **Info**: hardware list, and technical details that are closed at first; battery health and storage at the right. The health has a figure, a bar
+   and a word, so it does not depend on the colour alone, and a chart of its change over the years.
 
 ## Motion
 
