@@ -3,6 +3,7 @@
 use std::{sync::mpsc, thread, time::Duration};
 
 use dragon_rs::{
+    battery::{self, Battery},
     system::{self, Usage},
     tools::{self, Junk},
 };
@@ -18,7 +19,7 @@ pub enum Job {
 
 pub enum Report {
     Sample { memory: Option<Usage>, volumes: Vec<(char, Usage)> },
-    Info { info: Vec<(&'static str, String)>, drives: Vec<String> },
+    Info { info: Vec<(&'static str, String)>, drives: Vec<String>, battery: Option<Battery> },
     Freed(Result<u64, String>),
     Sizes(Vec<(Junk, u64)>),
     Cleaned(u64),
@@ -31,6 +32,7 @@ pub struct Local {
     pub volumes: Vec<(char, Usage)>,
     pub drives: Vec<String>,
     pub info: Vec<(&'static str, String)>,
+    pub battery: Option<Battery>,
     pub freed: Option<Result<u64, String>>,
     pub sizes: Option<Vec<(Junk, u64)>>,
     pub cleaned: Option<u64>,
@@ -45,7 +47,9 @@ impl Local {
             Report::Sample { memory, volumes } => {
                 (self.memory, self.volumes) = (memory, volumes);
             }
-            Report::Info { info, drives } => (self.info, self.drives) = (info, drives),
+            Report::Info { info, drives, battery } => {
+                (self.info, self.drives, self.battery) = (info, drives, battery);
+            }
             Report::Freed(result) => {
                 self.freed = Some(result);
                 self.busy = false;
@@ -72,7 +76,12 @@ pub fn start(ctx: &egui::Context) -> (mpsc::Receiver<Report>, mpsc::Sender<Job>)
     });
     let ctx = ctx.clone();
     thread::spawn(move || {
-        let _ = tx.send(Report::Info { info: system::hardware_info(), drives: system::drives() });
+        let _ = tx.send(Report::Info {
+            info: system::hardware_info(),
+            drives: system::drives(),
+            battery: battery::battery(),
+        });
+        ctx.request_repaint();
         for job in job_rx {
             for report in run(job) {
                 let _ = tx.send(report);
