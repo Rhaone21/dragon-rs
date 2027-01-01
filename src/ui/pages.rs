@@ -16,8 +16,8 @@ use super::{
     curve::curve_editor,
     graph, motion,
     widgets::{
-        bytes, decimal, dim, fan_speed, figure, focus_ring, fullness, heading, icons, meter, panel,
-        primary, ring, secondary, segmented, swatch, switch, thousands, title, Released,
+        bar, bytes, decimal, dim, fan_speed, figure, focus_ring, fullness, heading, health, icons,
+        meter, panel, primary, ring, secondary, segmented, swatch, switch, thousands, title, Released,
     },
 };
 use crate::{
@@ -650,6 +650,41 @@ pub fn info(ui: &mut egui::Ui, app: &mut App) {
                 }
             });
         },
-        |ui, app, _| storage_panel(ui, app, 0.0),
+        |ui, app, _| {
+            battery_panel(ui, app);
+            storage_panel(ui, app, 0.0);
+        },
     );
+}
+
+fn battery_panel(ui: &mut egui::Ui, app: &App) {
+    panel(ui, |ui| {
+        ui.label(heading("Kesehatan baterai"));
+        let Some(battery) = app.local.battery else {
+            // The hardware list arrives in the same report.
+            let reading = app.local.info.is_empty();
+            ui.label(dim(if reading { "Membaca..." } else { "Tidak terbaca" }));
+            return;
+        };
+        let (color, word) = health(battery.health());
+        ui.horizontal(|ui| {
+            ui.label(figure(format!("{:.0}%", battery.health() * 100.0)));
+            ui.label(dim(word).color(color));
+        });
+        bar(ui, battery.health(), color);
+        ui.add_space(4.0);
+        let capacity = |mwh: u32| format!("{} Wh", decimal(f64::from(mwh) / 1000.0, 1));
+        for (name, value) in [
+            ("Isi penuh sekarang", capacity(battery.full)),
+            ("Isi penuh saat baru", capacity(battery.design)),
+            ("Siklus isi", battery.cycles.map_or("Tidak dicatat".into(), |cycles| cycles.to_string())),
+        ] {
+            ui.horizontal(|ui| {
+                ui.label(dim(name));
+                right(ui, |ui| {
+                    ui.label(value);
+                });
+            });
+        }
+    });
 }
