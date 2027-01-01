@@ -72,6 +72,12 @@ impl Profile {
         Self { cpu: raise(STOCK_CPU.duties), gpu: raise(STOCK_GPU.duties) }
     }
 
+    /// The higher duty of both profiles at every step.
+    pub fn or_stronger(&self, other: &Self) -> Self {
+        let higher = |a: [u8; 7], b: [u8; 7]| std::array::from_fn(|step| a[step].max(b[step]));
+        Self { cpu: higher(self.cpu, other.cpu), gpu: higher(self.gpu, other.gpu) }
+    }
+
     pub fn duties(&self, fan: Fan) -> &[u8; 7] {
         match fan {
             Fan::Cpu => &self.cpu,
