@@ -151,10 +151,11 @@ pub fn hardware_info() -> Vec<(&'static str, String)> {
         let rows = query(&format!("SELECT {key} FROM {class}"));
         info.extend(rows.iter().filter_map(|row| Some((label, text(row, key)?))));
     }
-    for row in query("SELECT Capacity, Speed, DeviceLocator FROM Win32_PhysicalMemory") {
+    for row in query("SELECT Capacity, ConfiguredClockSpeed, DeviceLocator FROM Win32_PhysicalMemory") {
         if let Some(capacity) = number(&row, "Capacity") {
             let slot = text(&row, "DeviceLocator").unwrap_or_default();
-            let speed = number(&row, "Speed").map_or(String::new(), |speed| format!(", {speed} MT/s"));
+            // "Speed" is what the module could do, not what it runs at.
+            let speed = number(&row, "ConfiguredClockSpeed").map_or(String::new(), |speed| format!(", {speed} MT/s"));
             info.push(("RAM", format!("{} GB{speed} ({slot})", capacity >> 30)));
         }
     }
