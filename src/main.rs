@@ -1,15 +1,16 @@
 #![windows_subsystem = "windows"]
 
 mod local;
+mod notify;
 mod theme;
 mod ui;
 
-use std::{io, sync::mpsc, thread, time::Duration};
+use std::{io, sync::mpsc, thread, time::{Duration, Instant}};
 
 use dragon_rs::{
-    control::{Request, Response, Status},
+    control::{Heat, Request, Response, Status},
     fan::{Fan, Profile},
-    ipc,
+    games, ipc,
 };
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -18,10 +19,12 @@ use windows_sys::Win32::Graphics::Dwm::{
 };
 
 use local::{Job, Local, Report};
-use ui::Page;
+use ui::{Page, Range};
 
 /// Faster than the service samples, so a new sample shows up quickly.
 const REFRESH: Duration = Duration::from_secs(1);
+/// Time between two notifications about heat, so that a long game does not bring many.
+const QUIET: Duration = Duration::from_secs(30 * 60);
 
 struct Message {
     result: io::Result<Response>,
@@ -55,6 +58,10 @@ struct App {
     /// What the disk cleanup may delete, in the order of `Junk::ALL`.
     selected: [bool; 3],
     confirm_clean: bool,
+    /// Time span of the graph on the first page.
+    range: Range,
+    show_details: bool,
+    choose_games: bool,
 }
 
 fn main() -> eframe::Result {
@@ -109,8 +116,19 @@ fn color_title_bar(cc: &eframe::CreationContext) {
 
 fn talk_to_service(tx: &mpsc::Sender<Message>, requests: &mpsc::Receiver<Request>, ctx: &egui::Context) {
     let mut request = Request::Status;
+    let (mut hot, mut warned) = (false, None::<Instant>);
     loop {
         let message = Message { result: ipc::call(&request), action: request != Request::Status };
+        // Here and not in the window, which stands still while it is minimized.
+        if let Ok(Ok(status)) = &message.result {
+            if let Some(heat) = status.heat.as_ref().filter(|_| !hot) {
+                if warned.is_none_or(|time| time.elapsed() >= QUIET) {
+                    notify::warn("Laptop panas", &heat_text(heat));
+                    warned = Some(Instant::now());
+                }
+            }
+            hot = status.heat.is_some();
+        }
         if tx.send(message).is_err() {
             return;
         }
@@ -120,6 +138,16 @@ fn talk_to_service(tx: &mpsc::Sender<Message>, requests: &mpsc::Receiver<Request
             Err(mpsc::RecvTimeoutError::Timeout) => Request::Status,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
+    }
+}
+
+fn heat_text(heat: &Heat) -> String {
+    let text = "Suhu 90\u{b0} ke atas selama beberapa menit.";
+    match &heat.program {
+        Some((program, share)) => {
+            format!("{text} Paling banyak memakai CPU: {} ({share}% dari semua program).", games::title(program))
+        }
+        None => text.into(),
     }
 }
 
@@ -146,6 +174,9 @@ impl App {
             jobs,
             selected: [true, true, false],
             confirm_clean: false,
+            range: Range::Live,
+            show_details: false,
+            choose_games: false,
         }
     }
 
@@ -181,6 +212,11 @@ impl App {
     fn send(&mut self, request: Request) {
         self.action_error = None;
         self.busy = self.requests.send(request).is_ok();
+    }
+
+    /// Asks for information; unlike `start` this blocks no button.
+    fn ask(&self, job: Job) {
+        let _ = self.jobs.send(job);
     }
 
     fn start(&mut self, job: Job) {
