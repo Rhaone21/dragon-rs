@@ -1,9 +1,11 @@
 //! The five pages of the window.
 
 use dragon_rs::{
-    control::{Request, Status},
+    control::{Options, Request, Status},
     device::{webcam_on, PowerMode},
     fan::{Fan, Profile, MAX_DUTY},
+    games,
+    history::{self, DAY, SLOT},
     keyboard::Light,
     sensors::Snapshot,
     tools::Junk,
@@ -16,13 +18,14 @@ use super::{
     curve::curve_editor,
     graph, motion,
     widgets::{
-        bar, bytes, decimal, dim, fan_speed, figure, focus_ring, fullness, heading, health, icons,
+        bar, bytes, chip, decimal, dim, fan_speed, figure, focus_ring, fullness, heading, health, icons,
         meter, panel, primary, ring, secondary, segmented, swatch, switch, thousands, title, Released,
     },
 };
 use crate::{
     local::Job,
     theme::{self, ACCENT, ACCENT_DEEP, GAP, HOT, LINE, OK, PANEL, SERIES_2, TEXT, TEXT_DIM, WARN, WELL},
+    ui::Range,
     App,
 };
 
@@ -31,7 +34,7 @@ const SIDE: f32 = 272.0;
 /// without the graph.
 const MODE_STRIP: f32 = 112.0;
 const SIDE_HEIGHT: f32 = 526.0;
-const READOUTS: f32 = 237.0;
+const READOUTS: f32 = 257.0;
 
 struct Mode {
     name: &'static str,
@@ -102,14 +105,22 @@ pub fn home(ui: &mut egui::Ui, app: &mut App) {
     split(
         ui,
         app,
-        |ui, _| {
+        |ui, app| {
             panel(ui, |ui| {
                 if let Some(snapshot) = &status.snapshot {
                     readouts(ui, snapshot);
                     ui.add_space(GAP);
                 }
-                legend(ui);
-                graph::show(ui, &status.history, graph);
+                legend(ui, &mut app.range);
+                let step = match app.range {
+                    Range::Live => return graph::show(ui, &status.history, graph),
+                    Range::Day => SLOT,
+                    Range::Month => DAY,
+                };
+                let count = if step == DAY { 30 } else { (DAY / SLOT) as usize };
+                let now = history::now();
+                let steps = history::steps(&app.local.records, now, history::local_offset(), step, count);
+                graph::records(ui, &steps, step, graph);
             });
         },
         |ui, app, bottom| {
@@ -172,16 +183,25 @@ fn readout(ui: &mut egui::Ui, name: &str, temp: Option<u8>, missing: &str, rpm: 
     });
 }
 
-fn legend(ui: &mut egui::Ui) {
+fn legend(ui: &mut egui::Ui, range: &mut Range) {
+    // As high as the choices, so the text beside them is centred on them.
+    ui.spacing_mut().interact_size.y = 40.0;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         ui.label(heading("Riwayat suhu"));
         ui.add_space(8.0);
-        for (name, color) in [("CPU", ACCENT), ("GPU", SERIES_2)] {
+        let names = if *range == Range::Live { ["CPU", "GPU"] } else { ["CPU tertinggi", "Rata-rata"] };
+        for (name, color) in names.into_iter().zip([ACCENT, SERIES_2]) {
             let (rect, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
             ui.painter().circle_filled(rect.center(), 4.0, color);
             ui.label(dim(name));
         }
+        right(ui, |ui| {
+            let options = [(Range::Live, "5 menit"), (Range::Day, "24 jam"), (Range::Month, "30 hari")];
+            if let Some(chosen) = segmented(ui, "range", 228.0, &options, Some(*range), true) {
+                *range = chosen;
+            }
+        });
     });
 }
 
@@ -349,6 +369,64 @@ pub fn performance(ui: &mut egui::Ui, app: &mut App) {
             }
         },
     );
+    game_panel(ui, app, &status);
+}
+
+/// Lets the user list the games that get speed and cooling by themselves.
+fn game_panel(ui: &mut egui::Ui, app: &mut App, status: &Status) {
+    let options = &status.options;
+    let mut wanted = options.clone();
+    panel(ui, |ui| {
+        ui.spacing_mut().interact_size.y = 36.0;
+        ui.horizontal(|ui| {
+            ui.label(heading("Profil game"));
+            match &status.game {
+                Some(game) => ui.colored_label(OK, format!("Aktif: {}", games::title(game))),
+                None => ui.label(dim(if options.games_off { "Mati" } else { "Menunggu game" })),
+            };
+            right(ui, |ui| {
+                if switch(ui, "Profil game", !options.games_off, !app.busy) {
+                    wanted.games_off = !options.games_off;
+                }
+            });
+        });
+        ui.label(dim("Game di daftar ini otomatis dapat mode Sport dan kipas Dingin. Selesai main, setelanmu kembali."));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            for game in &options.games {
+                if chip(ui, games::title(game), icons::REMOVE, "Hapus", !app.busy).clicked() {
+                    wanted.games.retain(|other| other != game);
+                }
+            }
+            let name = if app.choose_games { "Tutup daftar" } else { "Tambah game" };
+            if ui.add(secondary(name)).clicked() {
+                app.choose_games = !app.choose_games;
+                if app.choose_games {
+                    app.ask(Job::Games);
+                }
+            }
+        });
+        if !app.choose_games {
+            return;
+        }
+        ui.label(dim("Dari catatan game Windows dan program yang sedang terbuka:"));
+        let Some(candidates) = &app.local.games else {
+            ui.spinner();
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            for game in candidates.iter().filter(|game| !options.games.contains(&game.program)) {
+                let response = chip(ui, games::title(&game.program), icons::ADD, "Tambah", !app.busy);
+                if response.on_hover_text(&game.path).clicked() {
+                    wanted.games.push(game.program.clone());
+                }
+            }
+        });
+    });
+    if wanted != *options {
+        app.send(Request::SetOptions(wanted));
+    }
 }
 
 fn mode_tile(ui: &mut egui::Ui, mode: &Mode, current: bool, enabled: bool) -> bool {
@@ -461,6 +539,15 @@ pub fn device(ui: &mut egui::Ui, app: &mut App) {
                 None => {
                     ui.label(dim("Tidak terbaca"));
                 }
+            }
+        });
+        divider(ui);
+        let hint = "Notifikasi kalau suhu 90\u{b0} ke atas sekitar 3 menit, selama aplikasi ini terbuka.";
+        setting(ui, icons::WARNING, "Peringatan panas", hint, |ui| {
+            let off = status.options.heat_warning_off;
+            if switch(ui, "Peringatan panas", !off, !app.busy) {
+                let options = Options { heat_warning_off: !off, ..status.options.clone() };
+                app.send(Request::SetOptions(options));
             }
         });
     });
@@ -638,23 +725,61 @@ pub fn info(ui: &mut egui::Ui, app: &mut App) {
                 let drives = app.local.drives.iter().map(|drive| ("Drive", drive.as_str()));
                 let mut previous = "";
                 for (name, value) in info.chain(drives).chain(firmware) {
-                    ui.horizontal(|ui| {
-                        // A repeated name is shown once, so the values below it read as a group.
-                        let label = if name == previous { "" } else { name };
-                        let (rect, _) = ui.allocate_exact_size(vec2(124.0, 22.0), Sense::hover());
-                        let font = FontId::proportional(theme::SIZE_BODY);
-                        ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, label, font, TEXT_DIM);
-                        ui.label(value);
-                    });
+                    // A repeated name is shown once, so the values below it read as a group.
+                    fact(ui, 124.0, if name == previous { "" } else { name }, value);
                     previous = name;
                 }
             });
+            details_panel(ui, app);
         },
         |ui, app, _| {
             battery_panel(ui, app);
             storage_panel(ui, app, 0.0);
         },
     );
+}
+
+fn fact(ui: &mut egui::Ui, width: f32, name: &str, value: &str) {
+    ui.horizontal_top(|ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 22.0), Sense::hover());
+        let font = FontId::proportional(theme::SIZE_BODY);
+        ui.painter().text(rect.left_top(), Align2::LEFT_TOP, name, font, TEXT_DIM);
+        ui.add(egui::Label::new(value).wrap());
+    });
+}
+
+/// Closed at first: few people need it, and it takes a moment to read.
+fn details_panel(ui: &mut egui::Ui, app: &mut App) {
+    panel(ui, |ui| {
+        ui.spacing_mut().interact_size.y = 36.0;
+        ui.horizontal(|ui| {
+            ui.label(heading("Detail teknis"));
+            right(ui, |ui| {
+                let name = if app.show_details { "Sembunyikan" } else { "Tampilkan" };
+                if ui.add(secondary(name)).clicked() {
+                    app.show_details = !app.show_details;
+                    if app.show_details && app.local.details.is_none() {
+                        app.ask(Job::Details);
+                    }
+                }
+            });
+        });
+        if !app.show_details {
+            return;
+        }
+        let Some(groups) = &app.local.details else {
+            ui.label(dim("Membaca..."));
+            return;
+        };
+        for group in groups {
+            ui.add_space(8.0);
+            ui.label(heading(group.name));
+            ui.spacing_mut().item_spacing.y = 4.0;
+            for (name, value) in &group.rows {
+                fact(ui, 184.0, name, value);
+            }
+        }
+    });
 }
 
 fn battery_panel(ui: &mut egui::Ui, app: &App) {
@@ -685,6 +810,11 @@ fn battery_panel(ui: &mut egui::Ui, app: &App) {
                     ui.label(value);
                 });
             });
+        }
+        if app.local.battery_history.len() > 1 {
+            ui.add_space(4.0);
+            ui.label(dim("Perubahan kesehatan"));
+            graph::battery(ui, &app.local.battery_history, 120.0);
         }
     });
 }
