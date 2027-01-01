@@ -80,7 +80,8 @@ appear as a banner on top of every page. Pages have a wide column and a 272 wide
 3. **Perangkat**: one list of settings, each with its control at the right.
 4. **Alat**: a large memory release panel with a round meter; below it the disk cleanup, which shows
    sizes first and asks before deleting, and the storage.
-5. **Info**: hardware list and storage.
+5. **Info**: hardware list; battery health and storage at the right. The health has a figure, a bar
+   and a word, so it does not depend on the colour alone.
 
 ## Motion
 
