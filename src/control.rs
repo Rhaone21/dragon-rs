@@ -8,6 +8,7 @@ use crate::{
     device::{webcam_on, with_webcam, PowerMode},
     fan::{mode_with_custom, Fan, Profile, Register},
     keyboard::Light,
+    processes::{busiest, Process, Times},
     sensors::{Error, Snapshot},
 };
 
@@ -22,12 +23,23 @@ const MAX_REAPPLY: u32 = 3;
 const STEADY: u32 = 30;
 /// Samples in the temperature history: five minutes at one sample every two seconds.
 pub const HISTORY: usize = 150;
+/// Percent that a listed game adds to the stock duties, like the preset "Dingin".
+const GAME_BOOST: u8 = 15;
+const HEAT_TEMP: u8 = 90;
+/// Hot samples before the warning: three minutes. Cooler samples count back, so the warning also
+/// needs three cool minutes to end.
+const HEAT_SAMPLES: u32 = 90;
+/// Hot samples at which the search for the busiest program begins.
+const HEAT_SEARCH: u32 = 75;
 
 pub trait Hardware {
     fn read(&mut self) -> Result<Snapshot, Error>;
     fn write(&mut self, register: Register, value: u8) -> Result<(), Error>;
     /// Sets the keyboard light. It cannot be read back.
     fn light(&mut self, light: Light) -> Result<(), Error>;
+
+    fn processes(&mut self) -> Vec<Process>;
+    fn process_times(&mut self) -> Times;
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -38,6 +50,38 @@ pub enum Request {
     Power(PowerMode),
     Webcam(bool),
     Light(Light),
+    SetOptions(Options),
+}
+
+/// What the service does by itself.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Options {
+    /// File names in lower case. While one of them runs, the laptop is fast and the fans strong.
+    pub games: Vec<String>,
+    pub games_off: bool,
+    pub heat_warning_off: bool,
+}
+
+impl Options {
+    /// Keeps the status small enough for the pipe.
+    const MAX_GAMES: usize = 80;
+    const MAX_NAME: usize = 80;
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.games.len() > Self::MAX_GAMES {
+            return Err(format!("at most {} games", Self::MAX_GAMES));
+        }
+        let bad = |name: &&String| name.is_empty() || name.len() > Self::MAX_NAME || **name != name.to_lowercase();
+        self.games.iter().find(bad).map_or(Ok(()), |name| Err(format!("bad program name: {name}")))
+    }
+}
+
+/// The laptop has been hot for minutes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Heat {
+    /// The program that used most of the processor time, and its share in percent.
+    pub program: Option<(String, u8)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -56,14 +100,28 @@ pub struct Status {
     pub profile: Option<Profile>,
     /// Why the service last left the custom profile by itself.
     pub notice: Option<String>,
+    pub options: Options,
+    /// The listed game that is running now.
+    pub game: Option<String>,
+    pub heat: Option<Heat>,
 }
 
 /// What survives a restart of the service.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Saved {
     pub profile: Option<Profile>,
     pub power_mode: Option<PowerMode>,
     pub light: Option<Light>,
+    pub options: Options,
+}
+
+/// What to undo when a listed game ends.
+struct Session {
+    /// The game raised the power mode, and the user has not chosen another one since.
+    raised: bool,
+    /// The user's own profile.
+    profile: Option<Profile>,
 }
 
 pub type Response = Result<Status, String>;
@@ -76,10 +134,14 @@ pub struct Controller<H> {
     reapplied: u32,
     steady: u32,
     restore_pending: bool,
-    /// The power mode the user chose; written once after a start.
+    /// The power mode the user chose.
     power_mode: Option<PowerMode>,
-    power_pending: bool,
+    /// The mode still to be written: the chosen one after a start, or the one for a game.
+    power_target: Option<PowerMode>,
     light_pending: bool,
+    session: Option<Session>,
+    hot_samples: u32,
+    times: Option<Times>,
 }
 
 impl<H: Hardware> Controller<H> {
@@ -88,24 +150,41 @@ impl<H: Hardware> Controller<H> {
         let profile = saved.profile.filter(|profile| profile.validate().is_ok());
         Self {
             hardware,
-            status: Status { firmware, profile, light: saved.light, ..Status::default() },
+            status: Status {
+                firmware,
+                profile,
+                light: saved.light,
+                options: saved.options,
+                ..Status::default()
+            },
             failures: 0,
             danger: 0,
             reapplied: 0,
             steady: 0,
             restore_pending: false,
             power_mode: saved.power_mode,
-            power_pending: saved.power_mode.is_some(),
+            power_target: saved.power_mode,
             light_pending: saved.light.is_some(),
+            session: None,
+            hot_samples: 0,
+            times: None,
         }
     }
 
-    /// The settings to use again after a restart.
+    pub fn status(&self) -> &Status {
+        &self.status
+    }
+
+    /// The settings to use again after a restart. What a game changed is not part of them.
     pub fn saved(&self) -> Saved {
         Saved {
-            profile: self.status.profile.clone(),
+            profile: match &self.session {
+                Some(session) => session.profile.clone(),
+                None => self.status.profile.clone(),
+            },
             power_mode: self.power_mode,
             light: self.status.light,
+            options: self.status.options.clone(),
         }
     }
 
@@ -115,7 +194,10 @@ impl<H: Hardware> Controller<H> {
             Request::Power(mode) => {
                 self.set_power(mode).map_err(|e| e.to_string())?;
                 self.power_mode = Some(mode);
-                self.power_pending = false;
+                self.power_target = None;
+                if let Some(session) = &mut self.session {
+                    session.raised = false;
+                }
                 // The firmware now loads another curve; that is not another program.
                 self.reapplied = 0;
             }
@@ -132,7 +214,12 @@ impl<H: Hardware> Controller<H> {
                 profile.validate()?;
                 self.status.notice = None;
                 match self.apply(&profile) {
-                    Ok(()) => self.status.profile = Some(profile),
+                    Ok(()) => {
+                        if let Some(session) = &mut self.session {
+                            session.profile = Some(profile.clone());
+                        }
+                        self.status.profile = Some(profile);
+                    }
                     Err(error) => {
                         self.release(None);
                         return Err(error.to_string());
@@ -146,15 +233,21 @@ impl<H: Hardware> Controller<H> {
                     return Err("could not restore automatic mode yet; retrying".into());
                 }
             }
+            Request::SetOptions(options) => {
+                options.validate()?;
+                self.status.options = options;
+            }
         }
         Ok(self.status.clone())
     }
 
     /// Takes one sample and checks that the fans still behave.
     pub fn tick(&mut self) {
-        if self.power_pending {
-            let mode = self.power_mode.expect("pending implies a mode");
-            self.power_pending = self.set_power(mode).is_err();
+        self.follow_games();
+        if let Some(mode) = self.power_target {
+            if self.set_power(mode).is_ok() {
+                self.power_target = None;
+            }
         }
         if self.light_pending {
             let light = self.status.light.expect("pending implies a light");
@@ -185,12 +278,92 @@ impl<H: Hardware> Controller<H> {
             self.status.history.pop_front();
         }
         self.status.history.push_back(temps.unwrap_or_default());
+        self.watch_heat(temps.unwrap_or_default().into_iter().flatten().max());
+    }
+
+    /// Starts or ends the game profile. The next lines of `tick` write what changed.
+    fn follow_games(&mut self) {
+        let options = &self.status.options;
+        let game = if options.games_off || options.games.is_empty() {
+            None
+        } else {
+            let running = self.hardware.processes();
+            options.games.iter().find(|game| running.iter().any(|process| process.name == **game)).cloned()
+        };
+        match (&game, self.session.is_some()) {
+            (Some(_), false) => {
+                // Without the current mode there would be nothing to return to.
+                let Some(mode) = self.status.snapshot.as_ref().and_then(|s| s.power_mode) else { return };
+                self.start_session(mode);
+            }
+            (None, true) => self.end_session(),
+            _ => {}
+        }
+        self.status.game = game;
+    }
+
+    fn start_session(&mut self, current: PowerMode) {
+        let mode = *self.power_mode.get_or_insert(current);
+        let raised = !matches!(mode, PowerMode::Sport | PowerMode::Extreme);
+        if raised {
+            self.power_target = Some(PowerMode::Sport);
+        }
+        let mut profile = Profile::boosted(GAME_BOOST);
+        let own = self.status.profile.take();
+        if let Some(own) = &own {
+            // Never cool less than what the user chose.
+            profile = profile.or_stronger(own);
+        }
+        self.session = Some(Session { raised, profile: own });
+        self.status.profile = Some(profile);
+        self.status.notice = None;
+        self.reset_counters();
+    }
+
+    fn end_session(&mut self) {
+        let Some(session) = self.session.take() else { return };
+        if session.raised {
+            self.power_target = self.power_mode;
+        }
+        if session.profile.is_some() {
+            self.status.profile = session.profile;
+            self.reset_counters();
+        } else if self.status.profile.is_some() {
+            self.release(None);
+        }
+    }
+
+    fn watch_heat(&mut self, highest: Option<u8>) {
+        if self.status.options.heat_warning_off {
+            self.hot_samples = 0;
+        } else if highest.is_some_and(|temp| temp >= HEAT_TEMP) {
+            self.hot_samples = (self.hot_samples + 1).min(HEAT_SAMPLES);
+        } else {
+            self.hot_samples = self.hot_samples.saturating_sub(1);
+        }
+        if self.hot_samples == 0 {
+            self.status.heat = None;
+        }
+        if self.status.heat.is_some() || self.hot_samples < HEAT_SEARCH {
+            self.times = None;
+        } else if self.hot_samples == HEAT_SAMPLES {
+            let now = self.hardware.process_times();
+            let program = self.times.take().and_then(|before| busiest(&before, &now));
+            self.status.heat = Some(Heat { program });
+        } else if self.times.is_none() {
+            self.times = Some(self.hardware.process_times());
+        }
     }
 
     /// Puts the stock settings back before the service exits. The saved profile is kept.
     pub fn stop(&mut self) -> Result<(), Error> {
         if self.status.profile.is_some() || self.restore_pending {
             self.restore()?;
+        }
+        if self.session.as_ref().is_some_and(|session| session.raised) {
+            if let Some(mode) = self.power_mode {
+                self.set_power(mode)?;
+            }
         }
         Ok(())
     }
@@ -228,6 +401,9 @@ impl<H: Hardware> Controller<H> {
     /// Leaves the custom profile. A failed restore is retried on every tick.
     fn release(&mut self, reason: Option<&str>) {
         self.status.profile = None;
+        if let Some(session) = &mut self.session {
+            session.profile = None;
+        }
         self.status.notice = reason.map(|r| format!("Kembali ke mode otomatis: {r}"));
         self.reset_counters();
         self.restore_pending = self.restore().is_err();
@@ -344,6 +520,9 @@ mod tests {
         writes: Vec<(Register, u8)>,
         lights: Vec<Light>,
         keyboard_missing: bool,
+        running: Vec<&'static str>,
+        /// Processor time of the only busy program; grows with every reading.
+        busy: u64,
     }
 
     impl Fake {
@@ -365,6 +544,8 @@ mod tests {
                 writes: Vec::new(),
                 lights: Vec::new(),
                 keyboard_missing: false,
+                running: Vec::new(),
+                busy: 0,
             }
         }
 
@@ -418,6 +599,15 @@ mod tests {
             }
             self.lights.push(light);
             Ok(())
+        }
+
+        fn processes(&mut self) -> Vec<Process> {
+            self.running.iter().map(|name| Process { id: 1, name: name.to_string() }).collect()
+        }
+
+        fn process_times(&mut self) -> Times {
+            self.busy += 70;
+            Times::from([((1, "render.exe".into()), self.busy), ((2, "idle.exe".into()), 5)])
         }
     }
 
@@ -727,5 +917,140 @@ mod tests {
         let end = c.hardware.read().unwrap();
         assert_eq!((end.power_mode, end.fan_mode), (start.power_mode, start.fan_mode));
         assert_eq!((end.cpu_curve, end.gpu_curve), (start.cpu_curve, start.gpu_curve));
+    }
+
+    fn with_game() -> Controller<Fake> {
+        let mut c = idle();
+        let options = Options { games: vec!["game.exe".into()], ..Options::default() };
+        c.handle(Request::SetOptions(options)).unwrap();
+        c.tick();
+        c.hardware.running = vec!["other.exe", "game.exe"];
+        c
+    }
+
+    fn power(c: &Controller<Fake>) -> Option<PowerMode> {
+        c.hardware.state.power_mode
+    }
+
+    #[test]
+    fn a_listed_game_gets_speed_and_cooling_until_it_ends() {
+        let mut c = with_game();
+        assert!(c.hardware.is_stock());
+        c.tick();
+        c.tick();
+        assert_eq!(c.status.game.as_deref(), Some("game.exe"));
+        assert_eq!(power(&c), Some(PowerMode::Sport));
+        let curve = c.hardware.state.cpu_curve.clone().unwrap();
+        assert_eq!(curve.duties, Profile::boosted(15).duties_on(Fan::Cpu, &SPORT_CPU));
+        assert_eq!((c.saved().power_mode, c.saved().profile), (Some(PowerMode::Balanced), None));
+        c.hardware.running.clear();
+        c.tick();
+        c.tick();
+        assert_eq!(c.status.game, None);
+        assert!(c.hardware.is_stock());
+        assert_eq!(power(&c), Some(PowerMode::Balanced));
+    }
+
+    #[test]
+    fn the_own_profile_returns_after_a_game() {
+        let mut c = with_game();
+        let own = Profile::boosted(20);
+        c.handle(Request::SetProfile(own.clone())).unwrap();
+        c.tick();
+        assert_eq!(c.saved().profile, Some(own.clone()));
+        assert_eq!(c.status.profile, Some(own.clone()), "a game never cools less");
+        c.hardware.running.clear();
+        c.tick();
+        assert_eq!(c.status.profile, Some(own));
+    }
+
+    #[test]
+    fn a_choice_during_a_game_stays() {
+        let mut c = with_game();
+        c.tick();
+        c.handle(Request::Power(PowerMode::Extreme)).unwrap();
+        c.handle(Request::Automatic).unwrap();
+        c.tick();
+        assert_eq!(c.status.profile, None, "the game profile does not come back");
+        c.hardware.running.clear();
+        c.tick();
+        assert_eq!(power(&c), Some(PowerMode::Extreme));
+        assert_eq!(c.saved().power_mode, Some(PowerMode::Extreme));
+    }
+
+    #[test]
+    fn heat_during_a_game_still_returns_to_automatic() {
+        let mut c = with_game();
+        c.tick();
+        c.hardware.state.cpu_temp = Some(MAX_TEMP);
+        for _ in 0..PATIENCE {
+            c.tick();
+        }
+        assert_eq!(c.status.profile, None);
+        assert!(c.status.notice.is_some());
+    }
+
+    #[test]
+    fn stopping_during_a_game_restores_the_laptop() {
+        let mut c = with_game();
+        c.tick();
+        c.stop().unwrap();
+        assert_eq!(power(&c), Some(PowerMode::Balanced));
+        assert!(c.hardware.is_stock());
+    }
+
+    #[test]
+    fn the_game_profile_can_be_off_and_refuses_bad_names() {
+        let mut c = with_game();
+        let games = vec!["game.exe".to_string()];
+        c.handle(Request::SetOptions(Options { games, games_off: true, ..Options::default() })).unwrap();
+        c.tick();
+        assert_eq!((c.status.game.clone(), power(&c)), (None, Some(PowerMode::Balanced)));
+        for name in ["", "Game.exe", &"x".repeat(81)] {
+            let options = Options { games: vec![name.into()], ..Options::default() };
+            assert!(c.handle(Request::SetOptions(options)).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn lasting_heat_names_the_busiest_program() {
+        let mut c = idle();
+        c.hardware.state.cpu_temp = Some(HEAT_TEMP);
+        for _ in 1..HEAT_SAMPLES {
+            c.tick();
+        }
+        assert_eq!(c.status.heat, None);
+        c.tick();
+        let program = Some(("render.exe".to_string(), 100));
+        assert_eq!(c.status.heat, Some(Heat { program }));
+        c.hardware.state.cpu_temp = Some(HEAT_TEMP - 1);
+        c.tick();
+        assert!(c.status.heat.is_some(), "one cooler sample does not end it");
+        for _ in 1..HEAT_SAMPLES {
+            c.tick();
+        }
+        assert_eq!(c.status.heat, None);
+    }
+
+    #[test]
+    fn settings_of_an_older_version_still_load() {
+        let old = r#"{"profile":null,"power_mode":"Balanced","light":{"level":3,"color":[255,0,0]}}"#;
+        let saved: Saved = serde_json::from_str(old).unwrap();
+        assert_eq!(saved.power_mode, Some(PowerMode::Balanced));
+        assert_eq!(saved.options, Options::default());
+    }
+
+    #[test]
+    fn the_largest_status_fits_through_the_pipe() {
+        let mut c = idle();
+        let games = (0..Options::MAX_GAMES).map(|i| format!("{i:0>80}")).collect();
+        c.handle(Request::SetOptions(Options { games, ..Options::default() })).unwrap();
+        c.hardware.state.cpu_temp = Some(100);
+        c.hardware.state.gpu_temp = Some(100);
+        for _ in 0..HISTORY {
+            c.tick();
+        }
+        let size = serde_json::to_vec(&c.handle(Request::Status)).unwrap().len();
+        assert!(size < 16 * 1024, "{size}");
     }
 }
