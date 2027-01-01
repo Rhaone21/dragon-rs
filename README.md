@@ -15,6 +15,7 @@ This is an unofficial project. It is not affiliated with or endorsed by MSI or S
 - Four power modes: extreme, sport, balanced and eco (eco can slow the CPU to about 0.8 GHz)
 - Per-key RGB keyboard light: brightness and one colour for all keys
 - Webcam switch
+- Battery health: what a full charge holds now, compared with a new battery
 - Memory release and disk cleanup
 - Turning fans and other motion that follow "Animation effects" in Windows
 
