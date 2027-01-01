@@ -1,3 +1,4 @@
+pub mod battery;
 pub mod control;
 pub mod decode;
 pub mod device;
