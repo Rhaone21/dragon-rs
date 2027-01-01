@@ -16,6 +16,7 @@ use crate::{
     device::PowerMode,
     fan::{Fan, Register},
     keyboard::{self, Light},
+    processes::{self, Process, Times},
 };
 
 /// Missing from windows-sys; value from pdh.h.
@@ -156,6 +157,14 @@ impl Hardware for Laptop {
 
     fn light(&mut self, light: Light) -> Result<(), Error> {
         Ok(keyboard::set(light)?)
+    }
+
+    fn processes(&mut self) -> Vec<Process> {
+        processes::running()
+    }
+
+    fn process_times(&mut self) -> Times {
+        processes::times()
     }
 }
 
