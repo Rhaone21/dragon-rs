@@ -24,6 +24,8 @@ pub mod icons {
     pub const COLOR: &str = "\u{E790}";
     pub const CAMERA: &str = "\u{E8B8}";
     pub const WARNING: &str = "\u{E7BA}";
+    pub const REMOVE: &str = "\u{E711}";
+    pub const ADD: &str = "\u{E710}";
 }
 
 pub fn dim(text: impl Into<String>) -> RichText {
@@ -60,6 +62,17 @@ pub fn primary(text: impl Into<String>) -> Button<'static> {
 
 pub fn secondary(text: impl Into<String>) -> Button<'static> {
     Button::new(RichText::new(text)).min_size(vec2(0.0, 36.0))
+}
+
+/// A small button for one entry of a list: its name, then an icon for what a click does.
+pub fn chip(ui: &mut egui::Ui, name: &str, icon: &str, action: &str, enabled: bool) -> Response {
+    let mut text = egui::text::LayoutJob::default();
+    let format = |font, color| egui::TextFormat { font_id: font, color, valign: egui::Align::Center, ..Default::default() };
+    text.append(name, 0.0, format(FontId::proportional(theme::SIZE_BODY), TEXT));
+    text.append(icon, 8.0, format(theme::icon(11.0), TEXT_DIM));
+    let response = ui.add_enabled(enabled, Button::new(text).min_size(vec2(0.0, 32.0)));
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, format!("{action} {name}")));
+    response
 }
 
 pub fn focus_ring(ui: &egui::Ui, response: &Response, rect: Rect) {
