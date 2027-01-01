@@ -229,6 +229,15 @@ pub fn fullness(share: f32) -> (Color32, Option<&'static str>) {
     }
 }
 
+/// Colour and word of the capacity that a battery has left.
+pub fn health(share: f32) -> (Color32, &'static str) {
+    match share {
+        s if s >= 0.8 => (OK, "Baik"),
+        s if s >= 0.6 => (WARN, "Menurun"),
+        _ => (HOT, "Lemah"),
+    }
+}
+
 /// The share and colour to draw: it fills up when it comes into view, and pulses three times
 /// if it is nearly full.
 fn filling(ui: &egui::Ui, id: egui::Id, share: f32) -> (f32, Color32) {
@@ -274,6 +283,14 @@ pub fn meter(ui: &mut egui::Ui, share: f32, released: Released, busy: bool) {
     if busy {
         motion::busy(ui, rect);
     }
+}
+
+/// A bar without a warning for a full one, for a share that should be high.
+pub fn bar(ui: &mut egui::Ui, share: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+    ui.painter().rect_filled(rect, 3, WELL);
+    let filled = Rect::from_min_size(rect.min, vec2(rect.width() * share, rect.height()));
+    ui.painter().rect_filled(filled, 3, color);
 }
 
 /// A large round meter with the share in its middle.
@@ -354,6 +371,13 @@ mod tests {
         assert_eq!(fullness(0.84).1, None);
         assert_eq!(fullness(0.85), (WARN, Some("Hampir penuh")));
         assert_eq!(fullness(0.95), (HOT, Some("Penuh")));
+    }
+
+    #[test]
+    fn a_worn_battery_is_named() {
+        assert_eq!(health(0.80), (OK, "Baik"));
+        assert_eq!(health(0.73), (WARN, "Menurun"));
+        assert_eq!(health(0.59), (HOT, "Lemah"));
     }
 
     #[test]
