@@ -1,11 +1,16 @@
 pub mod battery;
 pub mod control;
 pub mod decode;
+pub mod details;
 pub mod device;
 pub mod fan;
+pub mod games;
+pub mod history;
 pub mod ipc;
 pub mod keyboard;
 mod pipe_io;
+pub mod processes;
+mod registry;
 pub mod sensors;
 pub mod system;
 pub mod tools;
