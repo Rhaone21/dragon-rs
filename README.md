@@ -10,12 +10,17 @@ This is an unofficial project. It is not affiliated with or endorsed by MSI or S
 
 ## Features
 
-- CPU and GPU temperature, fan speed, clock, load and battery, with a five minute graph
+- CPU and GPU temperature, fan speed, clock, load and battery, with a graph of 5 minutes, 24 hours or
+  30 days
 - Custom fan curves that can never cool less than the stock curve the firmware has loaded
 - Four power modes: extreme, sport, balanced and eco (eco can slow the CPU to about 0.8 GHz)
 - Per-key RGB keyboard light: brightness and one colour for all keys
 - Webcam switch
-- Battery health: what a full charge holds now, compared with a new battery
+- Game profile: while a game from your list runs, the laptop uses the sport mode and stronger fans,
+  and returns to your settings afterwards
+- Heat warning after about three minutes at 90 C or more, with the program that uses the CPU most
+- Battery health: what a full charge holds now, compared with a new battery, and its change over time
+- Technical details of the CPU, memory, graphics, board and drives, without a kernel driver
 - Memory release and disk cleanup
 - Turning fans and other motion that follow "Animation effects" in Windows
 
@@ -39,7 +44,7 @@ menu shortcut. Close the app before you update it. To remove the service and the
 .\target\release\dragon-service.exe uninstall
 ```
 
-Then delete `C:\Program Files\dragon-rs`.
+Then delete `C:\Program Files\dragon-rs`. It also holds your settings and the temperature records.
 
 ### Open the window at logon
 
@@ -62,6 +67,8 @@ Register-ScheduledTask -TaskName 'Dragon RS' `
 
 - A custom fan curve under long heavy load and after sleep
 - The keyboard light after sleep
+- The game profile with a real game; it was tested with a stand-in program
+- The look of the heat notification; the warning inside the window was seen
 
 ## Credits
 
